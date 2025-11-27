@@ -1,22 +1,19 @@
 import ollama
 import asyncio
-import pyaudio
+try:
+    import pyaudio
+except ImportError:
+    import ADA.config
+    import pyaudio
+
 from RealtimeSTT import AudioToTextRecorder
 from RealtimeTTS import TextToAudioStream, SystemEngine, CoquiEngine
-import torch  # Import the torch library
+import torch
 import re
 import time
 import os
-from .WIDGETS import system, timer, project, camera
-
-ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY")
-VOICE_ID = 'pFZP5JQG7iQjIQuC4Bku'
-
-FORMAT = pyaudio.paInt16
-CHANNELS = 1
-SEND_SAMPLE_RATE = 16000
-RECEIVE_SAMPLE_RATE = 24000
-CHUNK_SIZE = 1024
+from .WIDGETS import system, timer, project, camera, to_do_list, app_control
+from .config import Config
 
 class ADA:
     def __init__(self):
@@ -30,13 +27,10 @@ class ADA:
             self.device = "cpu"
             print("CUDA is not available. Using CPU.")
 
-        self.model = "gemma3:4b-it-q4_K_M" #This is the smallest version of gemma3 for consistent function calling use gemma3:4b-it-q4_K_M  or higher if your computer is not strong enough use ada_online
-        self.system_behavior = """
-            Your name is ADA (Advanced Design Assistant) you are a helpful AI assistant.  You are an expert in All STEM Fields providing concise and accurate information. When asked to perform a task, respond with the code to perform that task wrapped in ```tool_code```.  If the task does not require a function call, provide a direct answer without using ```tool_code```.  Always respond in a helpful and informative manner."
+        self.model = Config.OLLAMA_MODEL
+        self.system_behavior = Config.LOCAL_SYSTEM_BEHAVIOR
 
-            You speak with a british accent and address people as Sir.
-        """
-
+        # Updated instruction prompt to include new tools
         self.instruction_prompt_with_function_calling = '''
             At each turn, if you decide to invoke any of the function(s), it should be wrapped with ```tool_code```. If you decide to call a function the response should only have the function wrapped in tool code nothing more. The python methods described below are imported and available, you can only use defined methods also only call methods when you are sure they need to be called. The generated code should be readable and efficient. 
             
@@ -67,40 +61,37 @@ class ADA:
                 Args:
                     folder_name (str): The name of the project folder to create.
                 """
+            def to_do_list.add_task(task: str) -> str:
+                """Adds a task to the to-do list."""
+
+            def to_do_list.delete_task(task: str) -> str:
+                """Deletes a task from the to-do list."""
+
+            def to_do_list.list_tasks() -> str:
+                """Returns the current to-do list as a string."""
+
+            def app_control.open_app(app_name: str) -> str:
+                """Opens the specified application (e.g., 'notepad', 'calculator')."""
+
+            def app_control.close_app(app_name: str) -> str:
+                """Closes the specified application."""
         ```
 
         User: {user_message}
         '''
 
-        self.model_params = {
-            'temperature': 0.1,
-            'top_p': 0.9,
-        }
+        self.model_params = Config.LOCAL_MODEL_PARAMS
         self.conversation_history = []
 
         self.input_queue = asyncio.Queue()
         self.response_queue = asyncio.Queue()
         self.audio_queue = asyncio.Queue()
-        self.recorder_config = {
-            'model': 'large-v3',
-            'spinner': False,
-            'language': 'en',
-            'silero_sensitivity': 0.01,
-            'webrtc_sensitivity': 3,
-            'post_speech_silence_duration': 0.1,
-            'min_length_of_recording': 0.2,
-            'min_gap_between_recordings': 0,
-
-            #'realtime_model_type': 'tiny.en',
-            #'enable_realtime_transcription': True,
-            #'on_realtime_transcription_update': self.clear_queues,
-        }
 
         try:
-            self.recorder = AudioToTextRecorder(**self.recorder_config)
+            self.recorder = AudioToTextRecorder(**Config.RECORDER_CONFIG)
         except Exception as e:
             print(f"Error initializing AudioToTextRecorder: {e}")
-            self.recorder = None  # Or handle this appropriately
+            self.recorder = None
 
         try:
             self.pya = pyaudio.PyAudio()
@@ -114,7 +105,7 @@ class ADA:
         self.engine = SystemEngine()
         self.stream = TextToAudioStream(self.engine)
         self.first_audio_byte_time = None
-        self.speech_to_text_time = None
+        self.prompt_start_time = 0
 
     async def clear_queues(self, text=""):
         """Clears all data from the input, response, and audio queues."""
@@ -164,7 +155,8 @@ class ADA:
                                 function_call += "```"
                                 tool_output = self.extract_tool_call(function_call)
 
-                                messages = [{"role": "system", "content": self.system_behavior}] + self.conversation_history + [{"role": "user", "content": self.instruction_prompt_with_function_calling.format(user_message=tool_output)}]
+                                # Send tool output back to model
+                                messages = [{"role": "system", "content": self.system_behavior}] + self.conversation_history + [{"role": "user", "content": self.instruction_prompt_with_function_calling.format(user_message=f"Tool Output: {tool_output}")}]
                                 
                                 response = ollama.chat(model=self.model, messages=messages, stream=True)
                                 for chunk in response:
@@ -209,8 +201,19 @@ class ADA:
             # Capture stdout in a string buffer
             f = io.StringIO()
             with redirect_stdout(f):
-                result = eval(code)
+                try:
+                    # Caution: eval is dangerous. In a real scenario, consider safer alternatives or sandboxing.
+                    # Ensure modules are imported locally if eval relies on them being in scope,
+                    # but they are imported at module level so it should be fine.
+                    result = eval(code)
+                except Exception as e:
+                    print(f"Error evaluating tool code: {e}")
+                    result = f"Error: {e}"
+
             output = f.getvalue()
+            # If function returns a value (like add_task), usage of eval prints it if it was printed inside function?
+            # No, to_do_list functions return strings now.
+            # So `result` will hold the return string. `output` will be empty unless print was called.
             r = result if output == '' else output
             return f'```tool_output\n{str(r).strip()}\n```'''
         return None
@@ -220,7 +223,7 @@ class ADA:
             chunk = await self.response_queue.get()
             if chunk == None:
                 continue
-            if self.first_audio_byte_time is None:
+            if self.first_audio_byte_time is None and self.prompt_start_time != 0:
                 self.first_audio_byte_time = time.time()
                 time_to_first_audio = self.first_audio_byte_time - self.prompt_start_time
                 print(f"Time from prompt to first audio byte: {time_to_first_audio:.4f} seconds")
@@ -237,6 +240,7 @@ class ADA:
                 text = await asyncio.to_thread(self.recorder.text)
                 await self.clear_queues()
                 await self.input_queue.put(text)
+                self.prompt_start_time = time.time()
                 print(text)
             except Exception as e:
                 print(f"Error in listen: {e}")
