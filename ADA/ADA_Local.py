@@ -1,22 +1,19 @@
 import ollama
 import asyncio
-import pyaudio
+try:
+    import pyaudio
+except ImportError:
+    import ADA.config
+    import pyaudio
+
 from RealtimeSTT import AudioToTextRecorder
 from RealtimeTTS import TextToAudioStream, SystemEngine, CoquiEngine
-import torch  # Import the torch library
+import torch
 import re
 import time
 import os
 from .WIDGETS import system, timer, project, camera
-
-ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY")
-VOICE_ID = 'pFZP5JQG7iQjIQuC4Bku'
-
-FORMAT = pyaudio.paInt16
-CHANNELS = 1
-SEND_SAMPLE_RATE = 16000
-RECEIVE_SAMPLE_RATE = 24000
-CHUNK_SIZE = 1024
+from .config import Config
 
 class ADA:
     def __init__(self):
@@ -30,77 +27,22 @@ class ADA:
             self.device = "cpu"
             print("CUDA is not available. Using CPU.")
 
-        self.model = "gemma3:4b-it-q4_K_M" #This is the smallest version of gemma3 for consistent function calling use gemma3:4b-it-q4_K_M  or higher if your computer is not strong enough use ada_online
-        self.system_behavior = """
-            Your name is ADA (Advanced Design Assistant) you are a helpful AI assistant.  You are an expert in All STEM Fields providing concise and accurate information. When asked to perform a task, respond with the code to perform that task wrapped in ```tool_code```.  If the task does not require a function call, provide a direct answer without using ```tool_code```.  Always respond in a helpful and informative manner."
+        self.model = Config.OLLAMA_MODEL
+        self.system_behavior = Config.LOCAL_SYSTEM_BEHAVIOR
+        self.instruction_prompt_with_function_calling = Config.LOCAL_INSTRUCTION_PROMPT
 
-            You speak with a british accent and address people as Sir.
-        """
-
-        self.instruction_prompt_with_function_calling = '''
-            At each turn, if you decide to invoke any of the function(s), it should be wrapped with ```tool_code```. If you decide to call a function the response should only have the function wrapped in tool code nothing more. The python methods described below are imported and available, you can only use defined methods also only call methods when you are sure they need to be called. The generated code should be readable and efficient. 
-            
-            The response to a method will be wrapped in ```tool_output``` use the response to give the user an answer based on the information provided that is wrapped in ```tool_ouput```.
-
-            For regular prompts do not call any functions or wrap the response in ```tool_code```.
-
-            The following Python methods are available:
-
-            ```python
-            def camera.open() -> None:
-                """Open the camera"""
-
-            def system.info() -> None:
-                """ Gathers and prints system information including CPU, RAM, and GPU details. Only call when user ask about computer information. """
-
-            def timer.set(time_str):
-                """
-                Counts down from a specified time in HH:MM:SS format.
-
-                Args:
-                    time_str (str): The time to count down from in HH:MM:SS format.
-                """
-            def project.create_folder(folder_name):
-                """
-                Creates a project folder and a text file to store chat history.
-
-                Args:
-                    folder_name (str): The name of the project folder to create.
-                """
-        ```
-
-        User: {user_message}
-        '''
-
-        self.model_params = {
-            'temperature': 0.1,
-            'top_p': 0.9,
-        }
+        self.model_params = Config.LOCAL_MODEL_PARAMS
         self.conversation_history = []
 
         self.input_queue = asyncio.Queue()
         self.response_queue = asyncio.Queue()
         self.audio_queue = asyncio.Queue()
-        self.recorder_config = {
-            'model': 'large-v3',
-            'spinner': False,
-            'language': 'en',
-            'silero_sensitivity': 0.01,
-            'webrtc_sensitivity': 3,
-            'post_speech_silence_duration': 0.1,
-            'min_length_of_recording': 0.2,
-            'min_gap_between_recordings': 0,
-
-            #'realtime_model_type': 'tiny.en',
-            #'enable_realtime_transcription': True,
-            #'on_realtime_transcription_update': self.clear_queues,
-        }
 
         try:
-            self.recorder = AudioToTextRecorder(**self.recorder_config)
+            self.recorder = AudioToTextRecorder(**Config.RECORDER_CONFIG)
         except Exception as e:
             print(f"Error initializing AudioToTextRecorder: {e}")
-            self.recorder = None  # Or handle this appropriately
+            self.recorder = None
 
         try:
             self.pya = pyaudio.PyAudio()
@@ -114,7 +56,7 @@ class ADA:
         self.engine = SystemEngine()
         self.stream = TextToAudioStream(self.engine)
         self.first_audio_byte_time = None
-        self.speech_to_text_time = None
+        self.prompt_start_time = 0
 
     async def clear_queues(self, text=""):
         """Clears all data from the input, response, and audio queues."""
@@ -134,7 +76,7 @@ class ADA:
                     await self.input_queue.put(None)  # Signal to exit
                     break
                 await self.clear_queues()
-                self.prompt_start_time = time.time()
+                self.prompt_start_time = time.time() # Ensure prompt_start_time is updated here
                 await self.input_queue.put(prompt)
             except Exception as e:
                 print(f"Error in input_message: {e}")
@@ -209,7 +151,13 @@ class ADA:
             # Capture stdout in a string buffer
             f = io.StringIO()
             with redirect_stdout(f):
-                result = eval(code)
+                try:
+                    # Caution: eval is dangerous. In a real scenario, consider safer alternatives or sandboxing.
+                    result = eval(code)
+                except Exception as e:
+                    print(f"Error evaluating tool code: {e}")
+                    result = f"Error: {e}"
+
             output = f.getvalue()
             r = result if output == '' else output
             return f'```tool_output\n{str(r).strip()}\n```'''
@@ -220,7 +168,7 @@ class ADA:
             chunk = await self.response_queue.get()
             if chunk == None:
                 continue
-            if self.first_audio_byte_time is None:
+            if self.first_audio_byte_time is None and self.prompt_start_time != 0:
                 self.first_audio_byte_time = time.time()
                 time_to_first_audio = self.first_audio_byte_time - self.prompt_start_time
                 print(f"Time from prompt to first audio byte: {time_to_first_audio:.4f} seconds")
@@ -237,6 +185,7 @@ class ADA:
                 text = await asyncio.to_thread(self.recorder.text)
                 await self.clear_queues()
                 await self.input_queue.put(text)
+                self.prompt_start_time = time.time() # Ensure prompt_start_time is updated here as well (for STT)
                 print(text)
             except Exception as e:
                 print(f"Error in listen: {e}")
